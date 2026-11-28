@@ -27,7 +27,7 @@ class Page:
 
     def buyer(self, text):
         self.seq += 1
-        self.messages.append({"role": "buyer", "content": text, "time": str(self.seq)})
+        self.messages.append({"role": "buyer", "content": text, "time": str(self.seq), "key": f"m{self.seq}"})
 
     def read(self):
         buyer = next((m for m in reversed(self.messages) if m["role"] == "buyer"), {})
@@ -106,6 +106,58 @@ class PipelineAcceptance(unittest.TestCase):
         two = self.engine.process_once(ensure_live=False)
         self.assertIn("1–2天", two["draft"])
         self.assertTrue(two["sent"])
+
+    def test_guided_store_without_products_replies_to_first_and_second_turn(self):
+        target = self.stores / "client" / "merchant.yaml"
+        manifest = yaml.safe_load(target.read_text(encoding="utf-8"))
+        manifest["catalog"]["products"] = []
+        target.write_text(yaml.safe_dump(manifest, allow_unicode=True), encoding="utf-8")
+        self.cfg.set("guided_reception", True)
+        self.engine.reload_kb()
+        self.engine.interpreter = None
+        for text in ("你好", "台灯多少钱", "台灯多少钱"):
+            self.page.buyer(text)
+            self.assertTrue(self.engine.process_once(ensure_live=False)["sent"])
+            self.assertFalse(self.engine.process_once(ensure_live=False)["sent"])
+        self.assertEqual(len(self.page.sent), 3)
+        self.assertNotIn("99", self.page.sent[-1])
+
+    def test_guided_handoff_does_not_silence_independent_question(self):
+        self.cfg.set("guided_reception", True)
+        self.page.buyer("收到的商品坏了")
+        first = self.engine.process_once(ensure_live=False)
+        self.assertEqual(first["category"], "handoff_after_sale")
+        self.assertFalse(first["sent"])
+        self.assertEqual(len(self.events), 1)
+        self.page.buyer("测试台灯多少钱")
+        self.assertTrue(self.engine.process_once(ensure_live=False)["sent"])
+        self.assertIn("99", self.page.sent[-1])
+
+    def test_guided_media_is_acknowledged_without_claiming_to_read_it(self):
+        self.cfg.set("guided_reception", True)
+        self.page.buyer("【买家发来图片】")
+        result = self.engine.process_once(ensure_live=False)
+        self.assertTrue(result["sent"])
+        self.assertIn("暂时无法读取", result["draft"])
+        self.assertEqual(self.model.requests, [])
+
+    def test_guided_human_request_confirms_only_queued_handoff(self):
+        self.cfg.set("guided_reception", True)
+        self.page.buyer("帮我找人工客服")
+        self.assertTrue(self.engine.process_once(ensure_live=False)["sent"])
+        self.assertEqual(len(self.events), 1)
+        self.assertIn("人工", self.page.sent[-1])
+
+    def test_confirmed_copy_is_used_verbatim_on_next_turn(self):
+        kb = KnowledgeStore(self.reception_root / "shops", "client")
+        confirmed = "请把需要咨询的品名告诉我。"
+        faq = kb.stage("faq", [{"question": "测试台灯多少钱", "answer": confirmed,
+                               "source_type": "merchant_correction", "review_required": True}], "店主确认")
+        kb.activate(faq, reviewed=True)
+        self.page.buyer("测试台灯多少钱")
+        result = self.engine.process_once(ensure_live=False)
+        self.assertTrue(result["sent"])
+        self.assertEqual(self.page.sent, [confirmed])
 
     def test_adjacent_buyer_messages_are_not_lost(self):
         self.page.buyer("测试台灯")

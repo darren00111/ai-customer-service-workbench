@@ -34,7 +34,9 @@ async function loadEditContext(force=false){
   if(changed||force){
     const choices=result.choices.filter(c=>c.product_id===result.product_id);
     if(choices.length===1)$('quickProduct').value=productChoice(choices[0]);
-    $('quickKind').value=result.suggested_kind;$('quickValue').value='';$('quickResult').textContent='';
+    $('quickKind').value=result.suggested_kind;
+    $('quickValue').value=result.suggested_kind==='faq' ? result.reply : '';
+    $('quickResult').textContent='';
   }else if(Array.from($('quickProduct').options).some(o=>o.value===before))$('quickProduct').value=before;
   updateQuickKind();syncMerchantControls();
 }

@@ -78,8 +78,8 @@ def validate_manifest(data: dict, directory_id: str | None = None) -> None:
             raise MerchantConfigError("缺少 %s 配置对象" % section)
     platform = data["platform"]
     platform_type = platform.get("type", "feige")
-    if platform_type != "feige":
-        raise MerchantConfigError("社区版仅支持抖店飞鸽")
+    if platform_type not in {"feige", "pinduoduo", "taobao", "xiaohongshu"}:
+        raise MerchantConfigError("不支持的平台类型")
     owner = data.get("merchant_id", "local")
     if not isinstance(owner, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", owner):
         raise MerchantConfigError("merchant_id 只能包含1–64位字母、数字、下划线和短横线")
@@ -164,13 +164,13 @@ def default_manifest(store_id: str, name: str, port: int = 9222, platform_type="
     return data
 
 
-def onboarding_errors(data: dict, products: list[dict]) -> list[str]:
+def onboarding_errors(data: dict, products: list[dict], *, require_products: bool = True) -> list[str]:
     """Readiness check; blank facts are valid while building a merchant account."""
     errors = []
     business = data["business"]
     if not business.get("category"):
         errors.append("请填写 business.category")
-    if not products:
+    if require_products and not products:
         errors.append("请导入至少一件真实商品")
     if any(p.get("sample_data") or p.get("source") == "sample" for p in products):
         errors.append("商品中包含样例数据，不得用于自动发送")

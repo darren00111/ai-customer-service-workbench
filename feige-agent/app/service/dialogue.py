@@ -10,7 +10,7 @@ from .contracts import Interpreter, SYSTEM_INSTRUCTIONS, Understanding
 from .data import DataSource, checked_fact
 from .knowledge import KnowledgeStore
 from .context import date_bounds, extract_conditions, store_today, summarize
-from .retrieval import search_faq, validity
+from .retrieval import normalize, search_faq, validity
 from .grounding import canonical_region, attributes_asked, attribute_key, recommendation_scope
 
 REGIONS = ("黑龙江", "内蒙古", "新疆", "宁夏", "西藏", "广西", "广东", "湖南", "湖北",
@@ -20,6 +20,7 @@ CITY_REGIONS = {"长沙": "湖南", "广州": "广东", "深圳": "广东", "杭
 PRESALE = re.compile(r"(?:还没买|没下单|购买前|买之前|想买|如果|万一|支持|规则|政策)")
 AFTERSALE = re.compile(r"(?:退款|退钱|退货|换货|售后|投诉|赔偿|坏了|破了|开线|少发|漏发|发错|货不对板)")
 ACTION = re.compile(r"(?:我要|我想|帮我|申请|给我|已经|收到|买了|退一下|想退|要退|想换|要换)")
+UNREADABLE_MEDIA = re.compile(r"【买家发来(视频|语音|图片|暂不能识别的内容)】")
 
 
 def offline_understand(text: str, state: dict, products: list[dict]) -> Understanding:
@@ -117,9 +118,11 @@ def offline_understand(text: str, state: dict, products: list[dict]) -> Understa
 
 class ReceptionService:
     def __init__(self, source: DataSource, knowledge: KnowledgeStore | None = None,
-                 interpreter: Interpreter | None = None, as_of: date | None = None):
+                 interpreter: Interpreter | None = None, as_of: date | None = None, *,
+                 guided: bool = False, model_issue: str = ""):
         self.source, self.knowledge, self.interpreter = source, knowledge, interpreter
         self.as_of = as_of
+        self.guided, self.model_issue = guided, model_issue
         if knowledge and knowledge.store_id != source.store_id:
             raise ValueError("知识库与数据源必须属于同一店铺")
 
@@ -147,6 +150,33 @@ class ReceptionService:
                               "attribute_values": {key: str(value)[:1000] for key,value in (p.get("attributes") or {}).items()}}
                              for p in self.source.products]}
 
+    def _confirmed_reply(self, text, product_id, understanding):
+        active = self.knowledge.active("faq") if self.knowledge else None
+        if not active:
+            return "", []
+        synonyms = self.source.business.get("synonyms")
+        query = normalize(text, synonyms)
+        eligible = []
+        for index, row in enumerate(active["payload"]):
+            if row.get("source_type") != "merchant_correction" or validity(row) != "valid":
+                continue
+            scope = row.get("product_ids", [])
+            if (scope and product_id not in scope) or (row.get("requires_context") and not scope):
+                continue
+            exact = query and any(query == normalize(form, synonyms) for form in [row["question"], *row.get("aliases", [])])
+            semantic = (index == understanding.faq_index and not understanding.needs_clarification
+                        and set(understanding.intents) <= {"details", "unknown", "faq"})
+            if exact or semantic:
+                eligible.append(((bool(exact), bool(scope)), row["answer"]))
+        if not eligible:
+            return "", []
+        best = max(priority for priority, _ in eligible)
+        answers = {answer for priority, answer in eligible if priority == best}
+        if len(answers) != 1:
+            return "", []
+        value, evidence = checked_fact(answers.pop(), "faq.revision.%s" % active["id"], active["source"], self.source.demo)
+        return str(value), [evidence]
+
     def respond(self, text: str, state: dict | None = None, messages: list | None = None,
                 live: bool = False, authorized_order_ids: list[str] | None = None,
                 track_gaps: bool = True, session_id: str = "", platform_product: dict | None = None,
@@ -173,26 +203,31 @@ class ReceptionService:
             history.append({"role": "buyer", "content": text})
         mode = getattr(self.interpreter, "name", "offline_rules")
         model_error = False
-        model_status = ""
+        model_status = self.model_issue
+        media = UNREADABLE_MEDIA.fullmatch(text.strip())
         try:
-            request = self._request(text, state, history) if self.interpreter else None
+            request = self._request(text, state, history) if self.interpreter and not media else None
             if request is not None:
                 request["authorized_order_ids"] = authorized_order_ids or []
             understanding = (Understanding.from_dict(self.interpreter.understand(request),
-                              {p["product_id"] for p in self.source.products}) if self.interpreter
+                              {p["product_id"] for p in self.source.products}) if request is not None
                              else offline_understand(text, state, self.source.products))
         except Exception as exc:
             # No exception details: a future vendor SDK could include credentials.
             model_error = True
             from .qwen import ModelError
-            model_status = str(exc) if isinstance(exc, ModelError) else "模型理解失败，本轮未发送"
+            model_status = str(exc) if isinstance(exc, ModelError) else "千问理解失败"
             understanding = Understanding(intents=["unknown"], needs_clarification=True)
         # Protect explicit actions without letting bare aftersales keywords
         # override a successful semantic reading of policy/quoted/negated text.
         boundary = offline_understand(text, state, self.source.products)
+        if self.guided and (model_error or (understanding.intents == ["unknown"] and boundary.intents == ["greeting"])):
+            understanding = boundary
         action_text = re.sub(r'“[^”]*”|「[^」]*」|"[^"]*"|‘[^’]*’', "", text)
         explicit_after_sale = re.search(r"(?:我要|我想|帮我|给我)(?:申请)?(?:退货|退款|退钱|换货|退一下|退掉)|(?:收到|买了|到手).{0,15}(?:坏|破|裂|发错|漏发)", action_text)
-        force_boundary = (self.interpreter is None or model_error or explicit_after_sale or
+        concrete_issue = ("after_sale" in boundary.intents and not PRESALE.search(action_text) and
+                          re.search(r"坏了|破了|开线|少发|漏发|发错|货不对板|我要投诉|我要赔偿", action_text))
+        force_boundary = (self.interpreter is None or model_error or explicit_after_sale or concrete_issue or
                           ("human_request" in boundary.intents and action_text == text))
         if force_boundary and set(boundary.intents) & {"after_sale", "human_request"}:
             understanding = boundary
@@ -204,7 +239,7 @@ class ReceptionService:
                 understanding.product_id=correction['product_id']
                 understanding.clear_product=not bool(correction['product_id'])
                 understanding.variant={}
-            if correction.get('intent') and not explicit_after_sale:
+            if correction.get('intent') and not (explicit_after_sale or concrete_issue):
                 understanding.intents=[correction['intent']]
                 understanding.needs_clarification=False
         if "price" in understanding.intents and "promotion" in boundary.intents:
@@ -277,7 +312,7 @@ class ReceptionService:
         result = {"mode": mode, "model_connected": self.interpreter is not None and not model_error,
                   "demo": bool(demo_data), "understanding": understanding.to_dict(),
                   "evidence": [], "missing": [], "answers": [], "pending_intents": [],
-                  "automatic_resolution": False, "can_send": not model_error and not (live and demo_data),
+                  "automatic_resolution": False, "can_send": (not model_error or self.guided) and not (live and demo_data),
                   "model_error": model_error, "query_errors": [], "retrieval_candidates": []}
         result["model_status"] = model_status
         result["model_metrics"] = getattr(self.interpreter, "last_metrics", {}) if not model_error else {}
@@ -289,19 +324,31 @@ class ReceptionService:
             active_faq = self.knowledge.active("faq")
             if active_faq:
                 result["retrieval_candidates"] = search_faq(text, active_faq["payload"], state.get("product_id"), self.source.business.get("synonyms"))
+        confirmed, approved_evidence = self._confirmed_reply(text, state.get("product_id"), understanding)
+        independent = self.guided and not ({"after_sale", "human_request", "order_status"} & set(boundary.intents)) and (
+            bool(confirmed) or bool(set(boundary.intents) & {"price", "inventory", "details", "compare", "recommend", "greeting", "policy"}))
         if state.get("human_override") == "handoff":
             # A human took over: the tool may draft context but never auto-sends.
             result.update(action="handoff", category="handoff_human_override", can_send=False,
                           draft_reply="该会话已由人工接管。", confidence="high")
-        elif "after_sale" in intents or state.get("after_sale_open"):
+        elif "after_sale" in intents or (state.get("after_sale_open") and not independent):
             state["after_sale_open"] = True
             result.update(action="handoff", category="handoff_after_sale",
                           draft_reply="您的售后问题需要人工处理，已记录当前情况。", confidence="high")
         elif "human_request" in intents:
             result.update(action="handoff", category="handoff_human_request",
                           draft_reply="已记录您需要人工协助的请求。", confidence="high")
+        elif confirmed:
+            if live and self.interpreter is None and not self.guided:
+                result["can_send"] = False
+            result.update(action="reply", category="merchant_confirmed", confidence="high",
+                          draft_reply=confirmed, answers=[confirmed], evidence=approved_evidence,
+                          automatic_resolution=True)
+        elif media and self.guided:
+            result.update(action="ask_followup", category="need_clarification", confidence="high",
+                          draft_reply=f"收到您发来的{media[1]}了。我暂时无法读取里面的信息，方便用文字说一下想问什么吗？")
         else:
-            if live and self.interpreter is None:
+            if live and self.interpreter is None and not self.guided:
                 result["can_send"] = False
                 result["missing"].append("model_connection")
             # The interpreter may mark an incomplete request as ambiguous.
@@ -364,7 +411,8 @@ class ReceptionService:
         winner = None
         if self.knowledge and self.source.business.get('sales',{}).get('learning_mode')=='auto':
             winner = CommerceLearning(getattr(self.knowledge,'kb',self.knowledge)).metrics(self.source.business,knowledge_versions,self.source.products)['auto_applied_variant']
-        apply_sales(result,self.source.business,self.source.store_id,session_id,knowledge_versions,winner,self.source.products)
+        if result["category"] != "merchant_confirmed":
+            apply_sales(result,self.source.business,self.source.store_id,session_id,knowledge_versions,winner,self.source.products)
         # Keep archived/remembered agent text identical to the final response.
         if state.get('messages') and state['messages'][-1].get('role') in {'agent','assistant'}:
             state['messages'][-1]['content'] = result['draft_reply']

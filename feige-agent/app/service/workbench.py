@@ -15,7 +15,6 @@ from .sync import SyncManager
 from .learning import LearningLoop
 from .commerce import CommerceLearning, validate_sales
 from ..platforms import platform_info
-from ..edition import require_platform, require_capacity, BASE_CDP_PORT
 from .multichannel import WorkspaceData, SharedCatalog, ChannelInbox
 from .gapcards import GapBoard
 from .overrides import OverrideBook
@@ -48,8 +47,6 @@ class Workbench:
         rows = [{"store_id": key, "name": value["name"], "demo": True}
                 for key, value in self.fixtures.items()]
         if self.registry:
-            rows = []  # Optional examples remain in the separate experience window.
-        if self.registry:
             rows += [{"store_id": s.store_id, "name": s.name, "demo": False,
                       "platform": s.platform, "platform_name": platform_info(s.platform)['name'],
                       "merchant_id": s.merchant_id} for s in self.registry.load(enabled_only=False)]
@@ -65,7 +62,7 @@ class Workbench:
         return spec
 
     def knowledge(self, store_id):
-        if store_id not in self.fixtures and store_id not in {row["store_id"] for row in self.stores()}:
+        if store_id not in {row["store_id"] for row in self.stores()}:
             raise ValueError("店铺不存在，请先创建店铺")
         if store_id in self.fixtures:
             store = KnowledgeStore(self.root / "demo", store_id)
@@ -186,7 +183,7 @@ class Workbench:
         return kb.preview(revision)
 
     def activate(self, store_id, revision: int, reviewed: bool, operator="店主"):
-        if not reviewed:
+        if reviewed is not True:
             raise ValueError("请先预览并核对资料")
         with self._lock:
             kb = self.knowledge(store_id)
@@ -195,6 +192,99 @@ class Workbench:
             board.on_published(int(revision), lambda view: self.service(store_id, view, offline=True))
             board.on_feedback_published(int(revision))
         return self.info(store_id)
+
+    def parse_document(self, store_id, filename, encoded):
+        # Validate store selection, but never create or activate a revision while extracting.
+        if store_id not in {row['store_id'] for row in self.stores()}:
+            raise ValueError('请先选择本店')
+        from .document_import import parse_document
+        return parse_document(filename, encoded)
+
+    def stage_document(self, store_id, entries, source, product_id='', merge=True):
+        from .document_import import MAX_ITEMS, MAX_TEXT, MAX_ANSWER
+        if type(merge) is not bool or not isinstance(product_id, str):
+            raise ValueError('更新方式或商品范围无效')
+        if not isinstance(entries, list) or not entries or len(entries) > MAX_ITEMS:
+            raise ValueError('请保留 1 到 500 条需要导入的知识')
+        if not isinstance(source, str) or not source.strip() or len(source) > 300:
+            raise ValueError('请填写资料来源（最多 300 字）')
+        with self._lock:
+            kb = self.knowledge(store_id)
+            products = kb.active('products')
+            if product_id and product_id not in {p['product_id'] for p in (products['payload'] if products else [])}:
+                raise ValueError('适用商品不存在或已变化，请重新选择')
+            payload, total, questions = [], 0, set()
+            from .retrieval import normalize
+            for number, row in enumerate(entries, 1):
+                if not isinstance(row, dict):
+                    raise ValueError('知识条目格式无效')
+                question, answer = row.get('question'), row.get('answer')
+                if not isinstance(question, str) or not isinstance(answer, str) or not question.strip() or not answer.strip():
+                    raise ValueError(f'第 {number} 条需要填写完整的问题和答案')
+                question, answer = question.strip(), answer.strip()
+                total += len(question)+len(answer)
+                if len(question) > 300 or len(answer) > MAX_ANSWER or total > MAX_TEXT:
+                    raise ValueError('条目过长，请缩短问题或拆分正文')
+                key = normalize(question)
+                if not key or key in questions:
+                    raise ValueError(f'第 {number} 条问题重复或无有效文字，请修改问题后再保存')
+                questions.add(key)
+                location = row.get('source_location', '')
+                if not isinstance(location, str) or len(location) > 300:
+                    raise ValueError('来源位置无效')
+                payload.append({'question':question, 'answer':answer, 'aliases':[],
+                                'product_ids':[product_id] if product_id else [], 'review_required':True,
+                                'source_type':'document', 'source_location':location})
+            active_faq = kb.active('faq')
+            confirmed = [row for row in (active_faq['payload'] if active_faq else [])
+                         if row.get('source_type') == 'merchant_correction']
+            if any(normalize(row['question']) in questions and set(row.get('product_ids', [])) == ({product_id} if product_id else set())
+                   for row in confirmed):
+                raise ValueError('选中的条目与您确认过的答案重复。请取消该条，或从试聊里修改已确认的答案。')
+            if not merge:
+                payload.extend(confirmed)
+            demo = store_id in self.fixtures
+            revision = (kb.stage_incremental('faq', payload, source.strip(), demo) if merge
+                        else kb.stage('faq', payload, source.strip(), demo))
+            return kb.preview(revision)
+
+    def stage_document_catalog(self, store_id, entries, source):
+        from decimal import Decimal, InvalidOperation
+        from .document_import import MAX_ITEMS
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_ITEMS:
+            raise ValueError('请选择要导入的商品')
+        if not isinstance(source, str) or not 1 <= len(source.strip()) <= 300:
+            raise ValueError('资料来源无效')
+        products = []
+        for number, row in enumerate(entries, 1):
+            if not isinstance(row, dict):
+                raise ValueError(f'第 {number} 项商品格式不正确')
+            product_id, title = row.get('product_id'), row.get('title')
+            if not isinstance(product_id, str) or not 1 <= len(product_id.strip()) <= 180 or not (
+                    isinstance(title, str) and 1 <= len(title.strip()) <= 300):
+                raise ValueError(f'请核对第 {number} 项的商品编号和名称')
+            product = {'product_id': product_id.strip(), 'title': title.strip()}
+            for field, label in (('price', '售价'), ('stock', '库存')):
+                raw = row.get(field, '')
+                if not isinstance(raw, str) or len(raw) > 35:
+                    raise ValueError(f'请核对第 {number} 项商品的{label}')
+                value = raw.strip()
+                if not value:
+                    continue
+                try:
+                    amount = Decimal(value.strip('￥¥元 '))
+                    if not amount.is_finite() or not 0 <= amount <= 1_000_000_000 or (
+                            field == 'stock' and amount != amount.to_integral_value()):
+                        raise ValueError()
+                except (InvalidOperation, ValueError) as exc:
+                    raise ValueError(f'请把第 {number} 项商品的{label}改成明确的数字，或留空不更新') from exc
+                product[field] = {'value': int(amount) if field == 'stock' else float(amount),
+                                  'source': source.strip()}
+            products.append(product)
+        with self._lock:
+            kb = self.knowledge(store_id)
+            revision = kb.stage_incremental('products', products, source.strip(), store_id in self.fixtures)
+            return kb.preview(revision)
 
     def rollback(self, store_id, kind, reason, target=None, operator="店主"):
         """Restore the previously live revision; unsent drafts built on the newer one become stale."""
@@ -391,11 +481,9 @@ class Workbench:
             raise ValueError("请使用普通店铺标识，并填写1–100字店铺名称")
         if not isinstance(category, str) or not 1 <= len(category.strip()) <= 100:
             raise ValueError("请填写有效店铺品类")
-        with self._lock, self.registry.creation_guard():
+        with self._lock:
             existing = self.registry.load(enabled_only=False)
-            require_platform(platform)
-            require_capacity(existing, adding=True)
-            port = BASE_CDP_PORT
+            port = next(p for p in range(9222, 65536) if p not in {s.cdp_port for s in existing})
             platform_info(platform)
             manifest = default_manifest(store_id, name.strip(), port, platform, merchant_id)
             manifest["business"]["category"] = category.strip()
@@ -493,7 +581,17 @@ class Workbench:
         return self.inbox.save_draft(spec,conversation_id,messages[-1]['sequence'],result)
 
     def _pilot(self, store_id):
-        raise ValueError('社区版仅支持抖店，请从主窗口打开飞鸽登录和启动接待')
+        from ..channels.pinduoduo import PinduoduoPilot
+        from ..channels.taobao import QianniuPilot
+        spec = self.spec(store_id)
+        if spec.platform not in ('pinduoduo', 'taobao'):
+            raise ValueError('此连接用于淘宝和拼多多')
+        with self._lock:
+            if store_id not in self._pilots:
+                self._pilots[store_id] = (QianniuPilot(spec, self.live) if spec.platform == 'taobao' else
+                    PinduoduoPilot(spec, self.root.parent / 'profiles' / 'pinduoduo', self.live,
+                                   on_history=lambda rows:self.stage_observed_history(store_id,rows)))
+            return self._pilots[store_id]
 
     def stage_observed_history(self,store_id,rows):
         """Extract review candidates only from this store's observed records."""
@@ -548,7 +646,26 @@ class Workbench:
         return revisions
 
     def pilot_command(self, store_id, action, account_key='', reviewed=False):
-        raise ValueError('社区版仅支持抖店，请从主窗口打开飞鸽登录和启动接待')
+        if action == 'inspect_qianniu':
+            if self.spec(store_id).platform != 'taobao':
+                raise ValueError('请先选择淘宝店铺')
+            from ..channels.taobao import inspect_qianniu
+            return inspect_qianniu()
+        if action not in ('open_login', 'inspect', 'bind', 'poll', 'stop'):
+            raise ValueError('不支持的连接操作')
+        pilot = self._pilot(store_id)
+        if action in ('inspect','open_login','stop'):
+            state = self.stop_channel_monitor(store_id)
+            if state.get('stopping'):
+                raise ValueError('上一轮接待正在结束，请稍候再检查或断开连接')
+        if action == 'bind':
+            return pilot.bind(account_key, reviewed)
+        if action == 'stop':
+            pilot.close()
+            return pilot.status()
+        result=getattr(pilot, action)()
+        if action=='poll':self.reconcile_channel_deliveries(store_id)
+        return result
 
     def capture_product_revision(self,store_id):
         pilot=self._pilot(store_id)
@@ -778,7 +895,39 @@ class Workbench:
         self._closing_channels.discard(store_id)
 
     def start_channel_monitor(self, store_id, mode='draft', conversations=None, reviewed=False):
-        raise ValueError('社区版仅支持抖店，请从主窗口打开飞鸽登录和启动接待')
+        from ..channels.reception_worker import ChannelReceptionWorker
+        if mode not in ('draft','automatic','store') or reviewed is not True:
+            raise ValueError('请确认开始持续接待检查')
+        pilot = self._pilot(store_id)
+        self._finish_channel_stop(store_id)
+        if store_id in self._closing_channels:
+            raise ValueError('上一轮接待尚未结束，请稍候再启动')
+        if not pilot.bound:
+            raise ValueError('请先完成平台登录与店铺绑定')
+        conversations = conversations or []
+        if not isinstance(conversations,list) or len(conversations)>20 or any(not isinstance(v,str) or not 1<=len(v)<=200 for v in conversations):
+            raise ValueError('请从本店已采集会话中选择测试顾客')
+        if mode == 'automatic':
+            if pilot.spec.platform == 'taobao' and not pilot.status().get('verified_message_metadata'):
+                raise ValueError('千牛尚未核实逐条消息的作者与标识，请先完成客户端结构联调')
+            if not conversations:
+                raise ValueError('真实验收完成前，自动发送必须限定到明确的测试顾客')
+            if not self.models or not self.models.status().get('enabled'):
+                raise ValueError('请先启用并验证千问模型')
+            for cid in conversations:
+                if not self.live.is_live(self.spec(store_id),cid):
+                    raise ValueError('测试顾客必须来自本店已连接的平台消息')
+        authorization_generation=None
+        if mode=='store':
+            if conversations:raise ValueError('全店接待不使用测试顾客名单')
+            authorization_generation=self.require_store_automation(store_id)['generation']
+        with self._lock:
+            if self.stop_channel_monitor(store_id).get('stopping'):
+                raise ValueError('上一轮接待仍在结束，结束后才能重新启动')
+            worker = ChannelReceptionWorker(self,store_id,mode,conversations,authorization_generation)
+            self._channel_workers[store_id] = worker
+            worker.start()
+        return worker.status()
 
     def stop_channel_monitor(self,store_id):
         if store_id in self._channel_workers:

@@ -20,6 +20,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHand
 from .contracts import INTENTS, SYSTEM_INSTRUCTIONS, Understanding
 
 DEFAULT_MODEL = "qwen3.8-flash"
+DEFAULT_ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
 class ModelError(ValueError):
@@ -92,9 +93,22 @@ def _post(endpoint, key, payload):
             # Never retry authentication, throttling, redirects or service errors.
             # Upstream body/URL can echo secrets or customer data.
             messages = {400: "模型参数未被接口接受，请核对模型名称和接口地址", 401: "密钥未通过认证，请核对地域和密钥",
+                        402: "百炼账号付款状态异常，请在百炼检查余额和账单",
                         403: "模型访问被拒绝，请检查空间授权、IP 白名单和账号状态",
                         404: "接口或模型不存在，请核对模型名称和业务空间地址", 429: "模型调用额度或频率受限，请稍后重试"}
-            raise ModelError(messages.get(exc.code, "千问服务暂时不可用，本轮未发送") + f"（HTTP {exc.code}）") from None
+            provider_message = ""
+            if exc.code in (400, 402, 403, 429):
+                try:
+                    error = json.loads(exc.read(8192))
+                    error = (error.get("error") or error) if isinstance(error, dict) else {}
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if code == "AllocationQuota.FreeTierOnly":
+                        provider_message = "百炼试用额度已用完且已设置用完即停。请先查看额度，再自行决定是否继续付费"
+                    elif code in ("Arrearage", "AccountOverdue"):
+                        provider_message = "百炼账号欠费，请在阿里云账单页面核对"
+                except (AttributeError, OSError, TypeError, ValueError):
+                    pass
+            raise ModelError((provider_message or messages.get(exc.code, "千问服务暂时不可用")) + f"（HTTP {exc.code}）") from None
         except (URLError, TimeoutError, OSError):
             if use_proxy == routes[-1]:
                 raise ModelError("千问网络连接失败或超时，本轮未发送，请稍后重试") from None
@@ -209,7 +223,7 @@ class QwenInterpreter:
 
 class ModelManager:
     def __init__(self, path=None, protect=None, unprotect=None):
-        self._path = Path(path) if path else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FeigeCustomerServiceCommunity" / "qwen.json"
+        self._path = Path(path) if path else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FeigeCustomerService" / "qwen.json"
         self._protect = protect or _protect
         self._unprotect = unprotect or (lambda raw: _protect(raw, True))
         self._lock = threading.RLock()
@@ -244,7 +258,8 @@ class ModelManager:
             raise ValueError("模型启用状态无效")
         if not isinstance(key, str) or len(key) > 2000 or (key and (not key.startswith("sk-") or any(c.isspace() for c in key))):
             raise ValueError("密钥格式无效，请重新粘贴")
-        endpoint = validate_endpoint(endpoint)
+        endpoint = validate_endpoint(endpoint or DEFAULT_ENDPOINT)
+        model = model or DEFAULT_MODEL
         QwenInterpreter(endpoint, "validation-only", model)
         with self._lock:
             previous = self._read()

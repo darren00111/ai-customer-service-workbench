@@ -15,15 +15,34 @@ const statusMeta = {
   stopping: { label: '正在停止', tone: 'warning', hint: '正在结束已开始的接待任务，请稍候。' },
 };
 
-const demoState = {version:'1.12.0-community',configured:0,online:0,needs_attention:0,pending_notifications:0,shops:[],notifications:[]};
+const demoState = {
+  version: '1.2.2', configured: 10, online: 7, needs_attention: 2, pending_notifications: 3,
+  ts: new Date().toISOString(),
+  shops: Array.from({ length: 10 }, (_, i) => {
+    const states = ['online', 'online', 'not_logged_in', 'online', 'online', 'online', 'error', 'online', 'stopped', 'online'];
+    return {
+      store_id: `shop_${String(i + 1).padStart(3, '0')}`,
+      name: `店铺${String(i + 1).padStart(2, '0')}`,
+      cdp_port: 9222 + i,
+      state: states[i], watching: states[i] === 'online',
+      counters: { rounds: 128 + i * 7, sent: 18 + i, skipped: 61, errors: i === 6 ? 2 : 0, handoffs: i % 3 },
+      page: { hint: statusMeta[states[i]]?.hint || '' },
+    };
+  }),
+  notifications: [
+    { event_id: 'demo-1', store_id: 'shop_003', buyer: '顾客 8***2', category: 'handoff_after_sale', summary: '尺码不合适，想申请换货', reason: '退换货/退款类', confidence: 'high', draft_reply: '亲，收到您的售后需求了。麻烦您发送一下订单编号，并说明需要退货、换货还是退款，我帮您核实处理。', created_at: Date.now() / 1000 - 86 },
+    { event_id: 'demo-2', store_id: 'shop_007', buyer: '顾客 3***9', category: 'handoff_quality', summary: '收到后发现袖口开线', reason: '质量问题', confidence: 'high', draft_reply: '亲，很抱歉给您带来不便。麻烦您发送一下订单编号和问题位置的清晰照片，我帮您核实。', created_at: Date.now() / 1000 - 310 },
+    { event_id: 'demo-3', store_id: 'shop_001', buyer: '顾客 1***5', category: 'handoff_human_request', summary: '请转人工客服', reason: '顾客要求人工', confidence: 'high', draft_reply: '您好，人工客服已收到您的消息，请问具体需要帮您处理什么问题呢？', created_at: Date.now() / 1000 - 660 },
+  ],
+};
 
 let state = demoState;
-let selectedId = null;
+let selectedId = demoState.shops[0].store_id;
 let apiReady = false;
 let busy = false;
 let toastTimer;
 let embedRequestInFlight = false;
-let platformFilter = 'feige';
+let platformFilter = 'all';
 const draftEdits = new Map();
 
 const $ = (id) => document.getElementById(id);
@@ -60,8 +79,7 @@ function setBusy(value) {
   busy = value;
   $('startAllButton').disabled = value;
   $('refreshButton').disabled = value;
-  $('addStoreButton').disabled = value || state.configured >= 1;
-  $('autoReplyButton').disabled = value || !selectedId;
+  $('addStoreButton').disabled = value;
   $('loginStoreButton').disabled = value || !selectedId;
   $('storeKnowledgeButton').disabled = value || !selectedId;
   $('connectionStoreButton').disabled = value || !selectedId;
@@ -149,7 +167,7 @@ function renderSelected() {
   if (!shop) {
     $('storeTitle').textContent='添加或选择店铺';$('storeStatus').textContent='未选择';
     $('storeStatus').className='status-pill neutral';
-    $('storeHint').textContent='添加你的抖店，再打开飞鸽登录并配置知识和模型。社区版限 1 家店铺。';
+    $('storeHint').textContent='选择平台并添加店铺，再单独登录和开启接待。';
     $('storeActionButton').disabled=true;$('detailList').replaceChildren();
     $('activityEmpty').hidden=false;return;
   }
@@ -163,8 +181,9 @@ function renderSelected() {
     : (shop.page?.hint || meta.hint);
 
   const action = $('storeActionButton');
-  const isActive = shop.state === 'online' || shop.state === 'starting' || shop.state === 'acceptance_monitoring' || shop.state==='store_monitoring';
-  action.textContent = shop.state==='stopping' ? '正在停止' : isActive ? '停止监听' : shop.can_start_store_reception ? '启动本店接待' : shop.connection?.runtime_available === false ? '连接并验收' : '启动店铺';
+  const isFeige = !shop.platform || shop.platform==='feige';
+  const isActive = shop.watching || shop.state === 'starting' || (isFeige && shop.desired && shop.state!=='online');
+  action.textContent = shop.state==='stopping' ? '正在停止' : isActive ? '停止接待' : isFeige ? '开始接待' : shop.can_start_store_reception ? '启动本店接待' : '连接并验收';
   action.dataset.action = isActive ? 'stop' : 'start';
   action.disabled = busy || shop.state==='stopping';
   $('browserHeading').textContent=shop.platform && shop.platform!=='feige' ? '客服连接' : '飞鸽原页面';
@@ -177,6 +196,7 @@ function renderSelected() {
     detailRow('真实验收',shop.acceptance?.label || '未验收'),
     detailRow('知识补全',shop.knowledge_queue?.error || `${shop.knowledge_queue?.open || 0} 项待处理`),
     detailRow('监听状态', shop.watching ? '运行中' : '未运行'),
+    detailRow('最近消息处理', shop.recent?.at(-1)?.text || (shop.watching ? '等待识别到买家新消息' : '尚未开始接待')),
     detailRow('检查次数', String(counters.rounds || 0)),
     detailRow('累计自动回复', `${cumulativeReplies(shop)} 条`),
     detailRow('本次运行回复', `${counters.sent || 0} 条`),
@@ -295,11 +315,7 @@ function renderMetrics() {
 }
 
 function render() {
-  $('addStoreButton').disabled = busy || state.configured >= 1;
-  $('addStoreButton').textContent = state.configured >= 1 ? '已接入 1 / 1 家抖店' : '添加抖店（限 1 家）';
-  $('autoReplyButton').disabled = busy || !selectedId;
   if(!visibleShops().some(s=>s.store_id===selectedId))selectedId=visibleShops()[0]?.store_id || null;
-  $('autoReplyButton').disabled = busy || !selectedId;
   renderShops();
   renderSelected();
   renderMetrics();
@@ -406,9 +422,11 @@ async function toggleStore() {
       showToast(result.ok ? '已打开该店铺的连接与验收页面' : result.error,!result.ok);
       return;
     }
+    const isFeige = !shop.platform || shop.platform==='feige';
+    if (action !== 'stop' && isFeige && !window.confirm('开始后，软件会回复这家店的真实买家（售后交人工）。请先核对飞鸽账号。现在开始接待吗？')) return;
     const result = action === 'stop'
       ? await window.pywebview.api.stop_store(selectedId)
-      : await window.pywebview.api.start_store(selectedId);
+      : await window.pywebview.api.start_store(selectedId, isFeige);
     await refreshState();
     if(!result.ok && result.state==='connection_required')await window.pywebview.api.open_workbench(selectedId);
     if (result.ok && action !== 'stop' && result.embed && !result.embed.ok) {
@@ -451,7 +469,6 @@ $('chooseQianniuButton').addEventListener('click',async()=>{
 const platformLoginHints={taobao:'淘宝使用千牛桌面客户端；实际收发需要核对客户端兼容性。',feige:'抖店使用本店独立的 Edge 登录窗口，登录后再核对客服页面与接待资料。',pinduoduo:'拼多多使用本店独立浏览器窗口，登录后再检查身份和消息连接。'};
 function closeAddStore(){if(!$('submitAddStore').disabled)$('addStoreDialog').close();}
 $('addStoreButton').addEventListener('click',()=>{
-  if(state.configured>=1){showToast('社区版最多接入 1 家抖店',true);return;}
   $('addStoreError').textContent='';
   if(platformFilter!=='all')$('newStorePlatform').value=platformFilter;
   $('newStorePlatformHint').textContent=platformLoginHints[$('newStorePlatform').value];
@@ -473,7 +490,8 @@ $('addStoreForm').addEventListener('submit',async event=>{
 });
 $('platformFilter').addEventListener('change',()=>{platformFilter=$('platformFilter').value;render();requestEmbeddedPage(false);});
 $('loginStoreButton').addEventListener('click',loginSelectedStore);
-$('storeKnowledgeButton').addEventListener('click',()=>openStoreSection(selectedId,'knowledge'));
+$('storeKnowledgeButton').addEventListener('click',()=>openStoreSection(selectedId,'versions'));
+$('connectModelButton').addEventListener('click',()=>openStoreSection(selectedId || '', 'model'));
 $('connectionStoreButton').addEventListener('click',()=>openStoreSection(selectedId,'connection'));
 
 async function markDone(eventId) {
@@ -555,7 +573,3 @@ const embedResizeObserver = new ResizeObserver(() => syncEmbedBounds());
 embedResizeObserver.observe($('browserHost'));
 
 render();
-
-$('autoReplyButton').addEventListener('click',()=>{const shop=state.shops.find(s=>s.store_id===selectedId);$('autoReplyMode').value=shop?.auto_reply_enabled?'auto':'suggest';$('autoReplyReviewed').checked=false;$('autoReplyError').textContent='';$('autoReplyDialog').showModal();});
-$('closeAutoReply').addEventListener('click',()=>$('autoReplyDialog').close());
-$('autoReplyForm').addEventListener('submit',async event=>{event.preventDefault();$('saveAutoReply').disabled=true;try{const result=await window.pywebview.api.configure_auto_reply(selectedId,$('autoReplyMode').value==='auto',$('autoReplyReviewed').checked);if(!result.ok){$('autoReplyError').textContent=result.error;return;}await refreshState();$('autoReplyDialog').close();showToast(result.hint);}catch(_){$('autoReplyError').textContent='修改失败，请刷新状态后重试';}finally{$('saveAutoReply').disabled=false;}});

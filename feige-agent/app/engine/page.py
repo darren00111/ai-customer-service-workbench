@@ -19,7 +19,7 @@ from .cdp import CDPClient, CDPError
 __all__ = ["PageAgent", "PageState"]
 
 _ASSETS = Path(__file__).resolve().parent.parent / "assets"
-FGA_VERSION = 8
+FGA_VERSION = 9
 
 
 class PageState:

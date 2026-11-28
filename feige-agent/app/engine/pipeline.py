@@ -71,7 +71,8 @@ class ReplyEngine:
         if self.store.get("decision_engine") == "standard" and self.cfg.get("auto_send"):
             from merchant import onboarding_errors, read_manifest
             manifest = read_manifest(STORES_KB_DIR / self.store_id / "merchant.yaml")
-            errors = onboarding_errors(manifest, self.products)
+            guided = self.cfg.get("guided_reception") and self.store.get("business", {}).get("reception", {}).get("enabled")
+            errors = onboarding_errors(manifest, self.products, require_products=not guided)
             if errors:
                 raise ValueError("店铺 %s 尚不能自动发送：%s" % (self.store_id, "；".join(errors)))
         return {"store": self.store.get("store_name") or self.store_id,
@@ -90,9 +91,17 @@ class ReplyEngine:
             provenance={"products": products or {}, "business": business or {}},
         )
         interpreter = self.interpreter
+        model_issue = ""
         if interpreter is None and self._interpreter_factory is not None:
-            interpreter = self._interpreter_factory()
-        return ReceptionService(source, knowledge, interpreter)
+            from ..service.qwen import ModelError
+            try:
+                interpreter = self._interpreter_factory()
+            except ModelError as exc:
+                if not self.cfg.get("guided_reception"):
+                    raise
+                model_issue = str(exc)
+        return ReceptionService(source, knowledge, interpreter,
+                                guided=bool(self.cfg.get("guided_reception")), model_issue=model_issue)
 
     @staticmethod
     def _human_draft(decision: dict) -> str:
@@ -266,7 +275,7 @@ class ReplyEngine:
             for message in reversed(msgs):
                 if message.get("role") != "buyer":
                     break
-                if message.get("content") == conv.get("last_msg"):
+                if message.get("key") and message["key"] == conv.get("last_buyer_key"):
                     break
                 batch.insert(0, message.get("content") or "")
                 if len(batch) >= 8:
@@ -277,7 +286,9 @@ class ReplyEngine:
         else:
             decision = classifier.classify(latest, self.store, self.products, **classify_args)
         draft = (decision.get("draft_reply") or "").strip()
-        if decision.get("action") == "handoff":
+        human_ack = (reception_enabled and self.cfg.get("guided_reception") and
+                     decision.get("category") == "handoff_human_request" and decision.get("can_send"))
+        if decision.get("action") == "handoff" and not human_ack:
             draft = self._human_draft(decision)
         result.update({
             "category": decision.get("category"),
@@ -325,10 +336,12 @@ class ReplyEngine:
         # Standard shops deduplicate the risky message, while later independent
         # information questions may still be answered.  If the outbox is down,
         # retain the legacy pause so the human task cannot silently disappear.
-        if decision.get("action") == "handoff":
+        if decision.get("action") == "handoff" and not (
+                human_ack and ((result.get("notification") or {}).get("queued") or
+                               (result.get("notification") or {}).get("duplicate"))):
             notification = result.get("notification") or {}
-            if standard and (notification.get("queued") or notification.get("duplicate")):
-                self.state.record_handoff(buyer, fp, latest, conversation_id=conversation_id)
+            if (standard or self.cfg.get("guided_reception")) and (notification.get("queued") or notification.get("duplicate")):
+                self.state.record_handoff(buyer, fp, latest, conversation_id=conversation_id, message_id=message_id)
                 result["skip"] = "该问题已生成待办，后续独立信息咨询仍可自动处理"
             else:
                 self.state.set_paused(buyer, True, conversation_id=conversation_id)
@@ -365,7 +378,7 @@ class ReplyEngine:
 
         if not draft:
             result["skip"] = "判定结果没有可发的草稿（需人工）"
-            if decision.get("action") == "handoff" and self.cfg.get("pause_on_handoff"):
+            if decision.get("action") == "handoff" and not human_ack and self.cfg.get("pause_on_handoff"):
                 self.state.set_paused(buyer, True, conversation_id=conversation_id)
                 result["paused"] = True
             self._log(result)
@@ -425,6 +438,7 @@ class ReplyEngine:
                 conversation_id=conversation_id,
                 product_id=decision.get("product_id") if standard else None,
                 pending_intent=decision.get("pending_intent") if standard else None,
+                message_id=message_id,
             )
             if reception_enabled:
                 self.state.set_dialogue(buyer, decision["state"], conversation_id)

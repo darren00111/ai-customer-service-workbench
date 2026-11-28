@@ -346,10 +346,14 @@ class KnowledgeStore:
     def preview(self, revision_id: int) -> dict:
         with self.connect() as db:
             row = db.execute("SELECT * FROM revisions WHERE id=?", (revision_id,)).fetchone()
+            requires_regression = db.execute(
+                "SELECT 1 FROM feedback WHERE revision_id=? AND status!='retired' LIMIT 1", (revision_id,)
+            ).fetchone() is not None
         if row is None:
             raise ValueError("版本不存在")
         value = dict(row)
         value["payload"] = json.loads(value["payload"])
+        value["requires_regression"] = requires_regression
         return value
 
     def import_products(self, content: str, format: str, source: str, demo: bool = False) -> int:

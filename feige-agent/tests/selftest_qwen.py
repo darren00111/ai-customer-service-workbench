@@ -37,6 +37,14 @@ class QwenTests(unittest.TestCase):
         self.manager.save(ENDPOINT, "qwen3.8-flash", FAKE_KEY)
         return self.manager
 
+    def test_key_only_defaults_to_public_beijing_endpoint(self):
+        settings = self.manager.save("", "", FAKE_KEY)
+        self.assertEqual(settings["endpoint"], "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.assertTrue(settings["enabled"])
+        with patch("app.service.qwen._post", return_value=completion({"intents": ["greeting"]})) as send:
+            self.assertTrue(self.manager.test()["connected"])
+        self.assertEqual(send.call_args.args[0], settings["endpoint"])
+
     def test_transport_prefers_direct_and_does_not_retry_http_errors(self):
         opener=MagicMock()
         opener.open.side_effect=HTTPError(ENDPOINT,401,'private upstream details',{},None)

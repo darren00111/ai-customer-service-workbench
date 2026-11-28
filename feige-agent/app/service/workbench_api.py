@@ -59,6 +59,15 @@ class WorkbenchAPI:
     def stage_knowledge(self, store_id, kind, content, source, format="json"):
         return self._result(lambda: self._workbench.stage(store_id, kind, content, source, format))
 
+    def parse_document(self, store_id, filename, encoded):
+        return self._result(lambda: self._workbench.parse_document(store_id, filename, encoded))
+
+    def stage_document(self, store_id, entries, source, product_id='', merge=True):
+        return self._result(lambda: self._workbench.stage_document(store_id, entries, source, product_id, merge))
+
+    def stage_document_catalog(self, store_id, entries, source):
+        return self._result(lambda: self._workbench.stage_document_catalog(store_id, entries, source))
+
     def preview_revision(self, store_id, revision):
         return self._result(lambda: self._workbench.knowledge(store_id).preview(int(revision)))
 
@@ -194,7 +203,13 @@ class WorkbenchAPI:
         return self._result(choose)
 
     def choose_qianniu_client(self):
-        return {'ok':False,'error':'社区版仅支持抖店飞鸽'}
+        from ..channels.qianniu_launcher import choose_client
+        def choose():
+            result = choose_client(self._window)
+            if not result['ok']:
+                raise ValueError(result['error'])
+            return result
+        return self._result(choose)
 
     def register_sync(self, store_id, path, kind, mode="merge", auto_publish=False, interval=60, trusted_outcomes=False):
         return self._result(lambda: self._workbench.sync(store_id).register(path, kind, mode, auto_publish, interval,trusted_outcomes))

@@ -191,7 +191,8 @@ class ConversationStore:
                      candidates: list | None = None, handoff: bool = False,
                      conversation_id: str | None = None,
                      product_id: str | None = None,
-                     pending_intent: str | None = None) -> None:
+                      pending_intent: str | None = None,
+                      message_id: str = "") -> None:
         with self._lock:
             conv = self.get(buyer, conversation_id)
             conv["last_fp"] = fp
@@ -202,6 +203,7 @@ class ConversationStore:
             conv["last_reply"] = reply[:300]
             conv["last_reply_at"] = time.time()
             conv["last_msg"] = latest[:200]
+            conv["last_buyer_key"] = message_id
             conv["replies"] = int(conv.get("replies", 0)) + 1
             conv["pending_candidates"] = candidates or []
             conv["pending_intent"] = pending_intent or ""
@@ -212,7 +214,7 @@ class ConversationStore:
             self.save()
 
     def record_handoff(self, buyer: str, fp: str, latest: str,
-                       conversation_id: str | None = None) -> None:
+                       conversation_id: str | None = None, message_id: str = "") -> None:
         """Deduplicate one risky message without blocking later independent questions."""
         with self._lock:
             conv = self.get(buyer, conversation_id)
@@ -220,6 +222,7 @@ class ConversationStore:
             if fp not in fps:
                 fps.append(fp)
             conv["last_msg"] = latest[:200]
+            conv["last_buyer_key"] = message_id
             conv["pending_intent"] = ""
             self.save()
 

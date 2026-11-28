@@ -82,7 +82,7 @@ class MultiStoreSupervisor:
                 row["failures"] = 0
                 row["next_retry"] = 0.0
 
-    def boot_store(self, store_id: str) -> dict:
+    def boot_store(self, store_id: str, enable_replies: bool = False) -> dict:
         spec = next((s for s in self.specs if s.store_id == store_id), None)
         if spec is None:
             raise KeyError("未知店铺：%s" % store_id)
@@ -95,6 +95,8 @@ class MultiStoreSupervisor:
         self._set(store_id, "starting")
         try:
             agent = self._agent(spec)
+            if enable_replies and spec.platform == "feige":
+                agent.enable_guided_reception()
             result = agent.boot()
             if result.get("ok"):
                 self._set(store_id, "online")

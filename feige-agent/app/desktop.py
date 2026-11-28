@@ -2,6 +2,7 @@
 """Native desktop shell and the small API exposed to the webview UI."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -19,7 +20,8 @@ UI_DIR = Path(__file__).resolve().parent / "ui"
 
 class DesktopAPI:
     def __init__(self, supervisor: MultiStoreSupervisor | None = None,
-                 embedder: EmbeddedBrowserController | None = None, workbench_api=None):
+                 embedder: EmbeddedBrowserController | None = None, workbench_api=None,
+                 setup_status_path: Path | None = None):
         # pywebview exposes public js_api attributes recursively.  Native
         # WebView/COM objects must never be traversed on its bridge thread.
         self._supervisor = supervisor or MultiStoreSupervisor(browser_app_mode=True)
@@ -30,6 +32,9 @@ class DesktopAPI:
         self._workbench_lock = threading.RLock()
         self._login_attempts = {}
         self._knowledge_cache = (0, {})
+        self._setup_status_path = setup_status_path
+        self._setup_status_lock = threading.Lock()
+        self._last_setup_snapshot = 0.0
         self._main_window = None
         self._experience_window = None
 
@@ -51,7 +56,11 @@ class DesktopAPI:
         self._experience_window = None
 
     def choose_qianniu_client(self):
-        return {'ok':False,'error':'社区版仅支持抖店飞鸽'}
+        from .channels.qianniu_launcher import choose_client
+        try:
+            return choose_client(self._main_window)
+        except (ValueError, OSError) as exc:
+            return {'ok': False, 'error': str(exc)}
 
     def _ensure_workbench(self):
         with self._workbench_lock:
@@ -65,11 +74,10 @@ class DesktopAPI:
             from .service.workbench_api import WorkbenchAPI, open_workbench
             self._ensure_workbench()
             self._workbench_api._initial_store = store_id
-            self._workbench_api._initial_section = section if section in ('connection','knowledge','cards','overrides') else ''
+            self._workbench_api._initial_section = section if section in ('connection','knowledge','versions','model','cards','overrides') else ''
             if self._workbench_window:
                 self._workbench_window.show()
-                if store_id:
-                    import json
+                if store_id or self._workbench_api._initial_section:
                     self._workbench_window.evaluate_js('if(!pending)loadStores('+json.dumps(store_id)+').then(()=>navigateToSection('+json.dumps(self._workbench_api._initial_section)+'))')
             else:
                 self._workbench_window = open_workbench(self._workbench_api)
@@ -82,8 +90,8 @@ class DesktopAPI:
         self._workbench_window = None
 
     def add_store(self, platform, name, merchant_id='local', category='通用零售') -> dict:
-        if platform != 'feige':
-            return {'ok':False,'error':'社区版仅支持抖店飞鸽'}
+        if platform not in ('feige','pinduoduo','taobao'):
+            return {'ok':False,'error':'请选择淘宝／天猫、抖店或拼多多'}
         if not isinstance(name,str) or not 1<=len(name.strip())<=100:
             return {'ok':False,'error':'请填写1–100字店铺名称'}
         if not isinstance(merchant_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',merchant_id):
@@ -102,54 +110,6 @@ class DesktopAPI:
         except (ValueError,OSError) as exc:
             return {'ok':False,'error':str(exc)}
         finally:self._operation_lock.release()
-
-    def configure_auto_reply(self, store_id, enabled, reviewed=False):
-        if type(enabled) is not bool:
-            return {'ok': False, 'error': '请选择建议回复或自动回复'}
-        if not self._operation_lock.acquire(blocking=False):
-            return {'ok': False, 'error': '已有店铺操作正在执行，请稍候'}
-        try:
-            from .config import STORES_KB_DIR
-            from merchant import read_manifest, onboarding_errors
-            import yaml
-            specs = self._supervisor.registry.load(enabled_only=False)
-            spec = next((s for s in specs if s.store_id == store_id), None)
-            if not spec or spec.platform != 'feige':
-                raise ValueError('请先添加本店抖店')
-            runtime = self._supervisor.runtime.get(store_id, {})
-            if runtime.get('desired') or runtime.get('state') not in ('stopped', None):
-                raise ValueError('请先停止本店接待，再修改回复模式')
-            workbench = self._ensure_workbench()._workbench
-            manifest_path = workbench.stores_dir / store_id / 'merchant.yaml'
-            manifest = read_manifest(manifest_path)
-            if enabled:
-                if reviewed is not True:
-                    raise ValueError('请核对本店登录身份、商品资料和测试消息后确认')
-                model = workbench.models.status() if workbench.models else {}
-                if not model.get('enabled') or not model.get('connected'):
-                    raise ValueError('请先配置并验证本机千问模型')
-                knowledge = workbench.knowledge(store_id).active('products')
-                if not knowledge or knowledge['demo']:
-                    raise ValueError('请先导入并启用本店真实商品资料')
-                errors = onboarding_errors(manifest, knowledge['payload'])
-                if errors:
-                    raise ValueError('；'.join(errors))
-            manifest['automation']['auto_send'] = enabled
-            manifest['automation']['auto_start'] = False
-            manifest['automation']['auto_send_after_sales'] = False
-            temporary = manifest_path.with_suffix('.community.tmp')
-            temporary.write_text(yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False), encoding='utf-8')
-            temporary.replace(manifest_path)
-            self._supervisor.specs = self._supervisor.registry.load()
-            agent = self._supervisor.agents.pop(store_id, None)
-            if agent:
-                agent.shutdown()
-            return {'ok': True, 'auto_reply_enabled': enabled,
-                    'hint': '设置已保存。点击启动店铺后生效；售后仍交人工处理。'}
-        except (ValueError, OSError) as exc:
-            return {'ok': False, 'error': str(exc)}
-        finally:
-            self._operation_lock.release()
 
     def login_store(self, store_id) -> dict:
         if not self._operation_lock.acquire(blocking=False):
@@ -173,9 +133,10 @@ class DesktopAPI:
             else:raise ValueError('该平台尚未提供登录入口')
             self._login_attempts[store_id]={'state':'verification_required','label':'已打开，待核对',
                 'detail':'请自行登录并核对店铺身份；登录窗口打开不代表消息接待已就绪'}
-            return {'ok':True,'store_id':store_id,'hint':('请在千牛客户端自行登录；多账号兼容性及收发仍待验证' if spec.platform=='taobao' else '请在本店独立窗口自行登录，再核对身份和接待资料')}
+            return {'ok':True,'store_id':store_id,'hint':('请在千牛客户端自行登录；多账号兼容性及收发仍待验证' if spec.platform=='taobao' else '请核对登录的是这家店，再回到主窗口点击「开始接待」')}
         except (ValueError,OSError,RuntimeError) as exc:
-            return {'ok':False,'error':str(exc),'needs_client_path':False}
+            from .channels.qianniu_launcher import QianniuClientNotFound
+            return {'ok':False,'error':str(exc),'needs_client_path':isinstance(exc,QianniuClientNotFound)}
         finally:self._operation_lock.release()
 
     def _workspace_overview(self,state):
@@ -243,12 +204,40 @@ class DesktopAPI:
         state['notifications']=self._supervisor.notifications.list_pending(limit=100)
         state['pending_notifications']=len(state['notifications'])
         self._workspace_overview(state)
-        state['edition'] = 'community'
-        state['max_stores'] = 1
-        flags = {s.store_id: bool(s.runtime_overrides.get('auto_send', False)) for s in self._supervisor.specs}
-        for shop in state.get('shops', []):
-            shop['auto_reply_enabled'] = flags.get(shop['store_id'], False)
+        self._write_setup_status(state)
         return state
+
+    def _write_setup_status(self, state):
+        if self._setup_status_path is None or not self._setup_status_lock.acquire(blocking=False):
+            return
+        try:
+            if time.monotonic() - self._last_setup_snapshot < 2:
+                return
+            from .service.qwen import ModelError, model_manager
+            try:
+                model = model_manager().status()
+                model_state = ('connected' if model['connected'] else 'connection_failed' if model['error']
+                               else 'not_verified' if model['enabled'] else 'off' if model['configured'] else 'not_configured')
+            except ModelError:
+                model_state = "configuration_error"
+            shops = []
+            for shop in state['shops']:
+                recent = shop.get('recent') or []
+                last_event = recent[-1] if recent else {}
+                shops.append({'store_id': shop['store_id'], 'platform': shop['platform'], 'state': shop['state'],
+                              'receiving': bool(shop.get('watching')),
+                              'last_message_stage': last_event.get('stage', 'unknown')})
+            target = self._setup_status_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            pending = target.with_suffix('.tmp')
+            pending.write_text(json.dumps({'updated_at_unix': int(time.time()), 'model': model_state, 'shops': shops},
+                                          ensure_ascii=False), encoding='utf-8')
+            pending.replace(target)
+            self._last_setup_snapshot = time.monotonic()
+        except OSError:
+            return
+        finally:
+            self._setup_status_lock.release()
 
     def _start_channel_store(self,store_id):
         control=self._ensure_workbench()
@@ -283,14 +272,15 @@ class DesktopAPI:
         finally:
             self._operation_lock.release()
 
-    def start_store(self, store_id: str) -> dict:
+    def start_store(self, store_id: str, enable_replies: bool = False) -> dict:
         if not self._operation_lock.acquire(blocking=False):
             return {"ok": False, "error": "已有启动任务正在执行，请稍候。"}
         try:
             spec=next((s for s in self._supervisor.specs if s.store_id==store_id),None)
             if spec and getattr(spec,'platform','feige') in ('pinduoduo','taobao'):
                 return self._start_channel_store(store_id)
-            result = self._supervisor.boot_store(store_id)
+            result = (self._supervisor.boot_store(store_id, enable_replies=True)
+                      if enable_replies is True else self._supervisor.boot_store(store_id))
             self._supervisor.start_monitor()
             if result.get("ok"):
                 spec = next((row for row in self._supervisor.specs if row.store_id == store_id), None)
@@ -372,9 +362,10 @@ def run_desktop(debug: bool = False, initial_store_id: str | None = None) -> Non
         raise RuntimeError("桌面组件未安装，请运行：pip install -r requirements.txt") from exc
 
     configure_desktop_identity()
-    api = DesktopAPI()
+    from .config import DATA_DIR
+    api = DesktopAPI(setup_status_path=DATA_DIR / 'setup-status.json')
     window = webview.create_window(
-        "抖店智能客服社区版 · 单店",
+        "抖店智能客服",
         (UI_DIR / "index.html").resolve().as_uri(),
         js_api=api,
         width=1440,

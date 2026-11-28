@@ -93,26 +93,35 @@ class Watcher:
             self.counters["handoffs"] += int(result.get("handoffs") or 0)
             for item in result.get("results") or []:
                 if item.get("sent") or item.get("skip") not in (
-                    "这条消息已经回过", "无买家消息", None
+                    "这条消息已经回过", "无买家消息", "最后一条不是买家消息", "这条消息已进入人工待办", None
                 ):
                     self._push(item)
         return result
 
     def _push(self, result: dict) -> None:
+        stage = "not_sent" if result.get("latest") else "not_detected"
         if result.get("sent"):
             text = "已回复 %s：%s" % (result.get("buyer") or "客户",
                                     (result.get("draft") or "")[:60])
-            level = "sent"
+            if result.get("mode") and not result.get("model_connected"):
+                text += "（千问未连通，使用本地资料或补问）"
+            level, stage = "sent", "confirmed"
         elif result.get("action") == "handoff" or result.get("paused"):
-            text = "%s 已转为人工处理" % (result.get("buyer") or "客户")
-            level = "handoff"
+            text = "已收到，未自动发送：" + (result.get("skip") or "等待人工")
+            level, stage = "handoff", "human_attention"
         elif result.get("skip") and result.get("latest"):
-            text = "跳过：%s（%s）" % (result.get("skip"), (result.get("latest") or "")[:30])
+            text = "已收到，未自动发送：%s" % result["skip"]
             level = "skip"
+        elif result.get("skip"):
+            text, level = result["skip"], "skip"
         else:
             return
+        if result.get("delivery_unknown"):
+            stage = "delivery_unconfirmed"
+        elif result.get("send_detail") and not result.get("sent"):
+            stage = "send_failed"
         self.events.append({"at": result.get("at") or datetime.now().strftime("%H:%M:%S"),
-                            "level": level, "text": text, "detail": result})
+                            "level": level, "text": text, "stage": stage, "detail": result})
 
     # ---------- 状态 ----------
 

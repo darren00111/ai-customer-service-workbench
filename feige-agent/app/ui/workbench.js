@@ -12,6 +12,8 @@ let currentModel = {};
 let channelInfo = {};
 let pilotAccountKey = '';
 let uncertainDeliveryToken = '';
+let documentDraft = null;
+let importReadSequence = 0;
 function canSendLive(info) {
   return !!(info.pilot?.bound && (info.connection?.platform==='pinduoduo' ||
     (info.connection?.platform==='taobao' && info.pilot?.verified_message_metadata)));
@@ -187,15 +189,25 @@ function renderModel(model) {
   if (!$('modelSettings').contains(document.activeElement)) {
     $('modelName').value = currentModel.model || 'qwen3.8-flash';
     $('modelEndpoint').value = currentModel.endpoint || '';
-    $('modelEnabled').checked = !!currentModel.enabled;
+    $('modelEnabled').checked = !currentModel.configured || !!currentModel.enabled;
   }
 }
 $('modelForm').addEventListener('submit', event => {
   event.preventDefault(); operation(async () => {
+    const key = $('modelKey').value.trim();
+    const enable = key ? true : $('modelEnabled').checked;
     try {
-      renderModel(await invoke('save_model_settings', $('modelEndpoint').value.trim(), $('modelName').value.trim(), $('modelKey').value.trim(), $('modelEnabled').checked));
+      renderModel(await invoke('save_model_settings', $('modelEndpoint').value.trim(), $('modelName').value.trim(), key, enable));
     } finally { $('modelKey').value = ''; }
-    await refreshInfo(); feedback('本机配置已保存。点击验证连接可检查密钥与模型权限。');
+    if (enable) {
+      try {
+        renderModel(await invoke('test_model_connection'));
+      } catch (error) {
+        $('modelStatus').textContent = error.message;
+        throw error;
+      }
+    }
+    await refreshInfo(); feedback(enable ? '千问已连通，可以开始试聊。' : '千问已停用。');
   });
 });
 $('testModel').addEventListener('click', () => operation(async () => {
@@ -227,6 +239,7 @@ async function operation(fn) {
     $('chatSend').disabled = !currentStore;
     syncStoreAutomationControls();
     if(typeof syncMerchantControls==='function')syncMerchantControls();
+    syncDocumentControls();
   }
 }
 function syncActivate() {
@@ -245,10 +258,7 @@ async function loadStores(selectId = '') {
   const stores = await invoke('list_stores');
   $('storeSelect').replaceChildren(...stores.map(shop => new Option(`${shop.platform_name ? shop.platform_name + ' · ' : ''}${shop.name}`, shop.store_id)));
   if (selectId) $('storeSelect').value = selectId;
-  $('storeSelect').disabled = stores.length===0;
-  $('storeOnboarding').hidden = stores.length>=1;
-  if(!stores.length){currentStore='';$('storeOnboarding').open=true;$('readiness').textContent='请先接入你的抖店。社区版限 1 家店铺。';$('chatSend').disabled=true;return;}
-  $('chatSend').disabled=false;
+  $('storeSelect').disabled = false;
   await selectStore();
 }
 async function selectStore() {
@@ -271,6 +281,7 @@ async function selectStore() {
   $('commonReviewed').checked=false; $('linkReviewed').checked=false; $('channelFile').value='';
   $('channelView').textContent='选择本店导入会话后查看原文与草稿。';
   $('importFile').value='';
+  resetDocumentReview(); syncImportMode();
   $('evaluation').textContent='人工纠错生成的版本需先通过回归验证，再确认启用。';
   resetPreview();
   await refreshInfo();
@@ -291,6 +302,10 @@ async function refreshInfo() {
     return button;
   }));
   const kinds = {products:'商品', business:'店铺政策', faq:'常见问答'};
+  const productValue = $('documentProduct').value;
+  $('documentProduct').replaceChildren(new Option('全店通用（不含商品专属参数）',''),
+    ...(info.catalog || []).map(product => new Option(`${product.title}（${product.product_id}）`,product.product_id)));
+  if(Array.from($('documentProduct').options).some(option=>option.value===productValue)) $('documentProduct').value=productValue;
   const selectedRevision = $('revisionSelect').value;
   $('revisionSelect').replaceChildren(...(info.revisions.length ? info.revisions.map(row =>
     new Option(`#${row.id} · ${kinds[row.kind]} · ${row.active ? '使用中' : '未启用'} · ${row.source}`, String(row.id))) :
@@ -457,15 +472,114 @@ $('createForm').addEventListener('submit', event => {
     feedback('店铺已创建，自动发送保持关闭。请导入真实资料，按连接状态完成后续验证。');
   });
 });
+function resetDocumentReview() {
+  documentDraft=null; $('documentEntries').replaceChildren(); $('documentReview').hidden=true;
+  syncDocumentControls();
+}
+function syncDocumentControls() {
+  $('documentStage').disabled=pending || !documentDraft || documentDraft.store!==currentStore;
+}
+function syncImportMode() {
+  const isDocument=$('importKind').value==='document';
+  $('importContent').required=!isDocument;
+  $('importTextLabel').hidden=isDocument;
+  $('importSubmit').textContent=isDocument ? '提取文档并进入审核' : '检查并生成版本';
+}
+function readDocumentFile(file) {
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onerror=()=>reject(new Error('文件读取失败，请重新选择文件'));
+    reader.onload=()=>resolve(String(reader.result).split(',',2)[1]);
+    reader.readAsDataURL(file);
+  });
+}
+function showDocumentReview(result, store, file, source) {
+  documentDraft={...result,store,file,source,views:{}};
+  $('documentSummary').textContent=`${result.filename} · 提取 ${result.count} 条 · 当前尚未保存、尚未启用`;
+  $('documentWarnings').replaceChildren(...result.warnings.map(message=>{
+    const li=document.createElement('li'); li.textContent=message; return li;
+  }));
+  $('documentMerge').value='merge'; $('documentProduct').value='';
+  renderDocumentChoices();
+  $('documentReview').hidden=false;
+  for(let parent=$('documentReview').parentElement;parent;parent=parent.parentElement)if(parent.tagName==='DETAILS')parent.open=true;
+  syncDocumentControls();
+}
+function renderDocumentChoices() {
+  const options = [];
+  if (documentDraft.products?.length) options.push(new Option(`商品资料（${documentDraft.products.length}）`,'products'));
+  if (documentDraft.entries.length) options.push(new Option(`常见问答（${documentDraft.entries.length}）`,'faq'));
+  $('documentKind').replaceChildren(...options);
+  $('documentKind').closest('label').hidden=options.length<2;
+  renderDocumentEntries();
+}
+function renderDocumentEntries() {
+  if (!documentDraft) return;
+  const type = $('documentKind').value;
+  const catalog = type==='products';
+  $('documentProduct').closest('label').hidden=catalog;
+  $('documentMerge').closest('label').hidden=catalog;
+  const entries=catalog ? documentDraft.products : documentDraft.entries;
+  const fields=catalog ? [['product_id','商品编号',180],['title','商品名称',300],['price','售价（元）',35],['stock','库存',35]]
+    : [['question','问题或知识标题',300],['answer','答案或资料正文',20000]];
+  documentDraft.views[type] ??= entries.map((entry,index)=>{
+    const card=document.createElement('article'); card.className='document-entry';
+    const label=document.createElement('label'); label.className='check';
+    const keep=document.createElement('input'); keep.type='checkbox'; keep.checked=true; keep.className='document-keep';
+    const title=document.createElement('span'); title.textContent=`保留第 ${index+1} 条 · ${entry.source_location}`;
+    label.append(keep,title);
+    card.append(label);
+    for (const [field,fieldLabel,max] of fields) {
+      const wrapper=document.createElement('label');wrapper.textContent=fieldLabel;
+      const input=document.createElement(field==='answer'?'textarea':'input');
+      input.value=entry[field] || '';input.maxLength=max;input.dataset.field=field;
+      if(field==='answer')input.rows=4;
+      wrapper.append(input);card.append(wrapper);
+    }
+    card.addEventListener('input',resetPreview);
+    return card;
+  });
+  $('documentEntries').replaceChildren(...documentDraft.views[type]);
+}
+$('documentKind').addEventListener('change',()=>{resetPreview();renderDocumentEntries();});
+$('importKind').addEventListener('change',()=>{++importReadSequence;resetDocumentReview();resetPreview();syncImportMode();});
+$('importDrop').addEventListener('dragover',event=>event.preventDefault());
+$('importDrop').addEventListener('drop',event=>{
+  event.preventDefault();
+  if(pending || !event.dataTransfer.files.length)return;
+  if(event.dataTransfer.files.length!==1){feedback('请一次拖入一个文件。',true);return;}
+  $('importFile').files=event.dataTransfer.files;
+  $('importFile').dispatchEvent(new Event('change'));
+});
 $('importFile').addEventListener('change', async () => {
+  const sequence=++importReadSequence;
+  resetDocumentReview(); resetPreview();
   const file = $('importFile').files[0];
   if (!file) return;
   if (file.size > 5_000_000) { feedback('单次导入限5MB，请拆分。', true); return; }
-  try { $('importContent').value = await file.text(); } catch (_) { feedback('文件读取失败。', true); }
+  $('source').value=file.name.slice(0,200);
+  if(!/\.(json|csv)$/i.test(file.name)) {
+    $('importKind').value='document';$('importContent').value='';syncImportMode();
+    $('importForm').requestSubmit();return;
+  }
+  if($('importKind').value==='document')$('importKind').value=file.name.toLowerCase().endsWith('.csv') ? 'products' : 'faq';
+  syncImportMode();
+  try { const text=await file.text(); if(sequence===importReadSequence)$('importContent').value=text; } catch (_) { feedback('文件读取失败。', true); }
 });
 $('importForm').addEventListener('submit', event => {
   event.preventDefault(); operation(async () => {
     resetPreview();
+    if($('importKind').value==='document') {
+      resetDocumentReview();
+      const file=$('importFile').files[0], store=currentStore, source=$('source').value.trim();
+      if(!file)throw new Error('请先选择需要导入的文档文件');
+      if(file.size>5_000_000)throw new Error('单次文件限5MB，请拆分');
+      const sequence=++importReadSequence;
+      const result=await invoke('parse_document',store,file.name,await readDocumentFile(file));
+      if(sequence!==importReadSequence || store!==currentStore || $('importFile').files[0]!==file)throw new Error('所选文件或店铺已变化，请重新提取');
+      showDocumentReview(result,store,file,source);
+      feedback(`已提取 ${result.count} 条，请核对并修改，当前知识库尚未改变。`);return;
+    }
     const isCsv = $('importFile').files[0]?.name.toLowerCase().endsWith('.csv');
     const row = await invoke('stage_knowledge', currentStore, $('importKind').value,
       $('importContent').value, $('source').value, isCsv ? 'csv' : 'json');
@@ -473,9 +587,33 @@ $('importForm').addEventListener('submit', event => {
     feedback('资料已生成待启用版本。请核对预览内容后再启用。');
   });
 });
+$('documentSelectAll').addEventListener('click',()=>{document.querySelectorAll('.document-keep').forEach(box=>box.checked=true);resetPreview();});
+$('documentSelectNone').addEventListener('click',()=>{document.querySelectorAll('.document-keep').forEach(box=>box.checked=false);resetPreview();});
+for(const id of ['documentProduct','documentMerge'])$(id).addEventListener('change',resetPreview);
+$('documentStage').addEventListener('click',()=>operation(async()=>{
+  if(!documentDraft || documentDraft.store!==currentStore)throw new Error('请重新提取本店文档');
+  const draft=documentDraft, store=currentStore;
+  const type=$('documentKind').value;
+  const catalog=type==='products';
+  const originals=catalog ? draft.products : draft.entries;
+  const entries=Array.from($('documentEntries').children).flatMap((card,index)=>card.querySelector('.document-keep').checked ? [{
+    ...Object.fromEntries(Array.from(card.querySelectorAll('[data-field]'),input=>[input.dataset.field,input.value])),
+    source_location:originals[index].source_location
+  }] : []);
+  resetPreview();
+  const source=`${draft.source.slice(0,120)} · ${draft.filename.slice(0,80)} · SHA256:${draft.sha256}`;
+  const row=catalog ? await invoke('stage_document_catalog',store,entries,source)
+    : await invoke('stage_document',store,entries,source,$('documentProduct').value,$('documentMerge').value==='merge');
+  if(store!==currentStore || documentDraft!==draft || $('documentKind').value!==type)throw new Error('审核文档已变化，请重新选择版本预览');
+  await refreshInfo();$('revisionSelect').value=String(row.id);showPreview(row);
+  draft.revision=row.id;
+  draft.stageKind=type;
+  $('documentSummary').textContent=`${draft.filename} · 已保存为待启用版本 #${row.id}，尚未启用`;
+  feedback('已保存待启用版本。请检查下方完整预览，核对后再确认启用。');
+}));
 function showPreview(row) {
   previewedRevision = row.id; $('reviewed').checked = false;
-  previewNeedsEvaluation = row.kind==='faq' && row.payload.some(item=>item.feedback_id);
+  previewNeedsEvaluation = !!row.requires_regression;
   previewPassed=false;
   $('preview').textContent = JSON.stringify({版本:row.id, 来源:row.source, 类型:row.kind, 内容:row.payload}, null, 2);
   for(let parent=$('preview').parentElement;parent;parent=parent.parentElement)if(parent.tagName==='DETAILS')parent.open=true;
@@ -546,6 +684,16 @@ $('revisionSelect').addEventListener('change', resetPreview);
 $('reviewed').addEventListener('change', syncActivate);
 $('activateButton').addEventListener('click', () => operation(async () => {
   await invoke('activate_revision', currentStore, previewedRevision, $('reviewed').checked);
+  if(documentDraft?.revision===previewedRevision){
+    const completed = documentDraft.stageKind;
+    if(completed==='products')documentDraft.products=[];
+    else documentDraft.entries=[];
+    if(documentDraft.products?.length || documentDraft.entries.length){
+      documentDraft.revision=null;
+      $('documentSummary').textContent='这一类已启用。还有另一类资料待核对。';
+      renderDocumentChoices();
+    }else resetDocumentReview();
+  }
   resetPreview(); await refreshInfo(); feedback('所选知识版本已启用，下一轮试聊将使用新资料。');
 }));
 $('cardSelect').addEventListener('change', () => operation(showCard));
@@ -584,9 +732,10 @@ $('rollbackButton').addEventListener('click', () => operation(async () => {
   feedback(`已回退到版本 #${result.restored}${result.reopened_cards.length ? '，相关问题卡片已重新打开' : ''}。未发送的旧草稿会重新校验。`);
 }));
 function navigateToSection(section) {
-  const id={connection:'modelSettings',knowledge:'merchantCatalog',versions:'knowledgeTitle',cards:'quickCards',overrides:'quickCorrectionForm'}[section];
+  const id={connection:'pilotPanel',knowledge:'merchantCatalog',versions:'knowledgeTitle',model:'modelSettings',cards:'quickCards',overrides:'quickCorrectionForm'}[section];
   const target=id && document.getElementById(id);if(!target)return;
   target.hidden=false;
+  if(target.tagName==='DETAILS')target.open=true;
   for(let parent=target;parent;parent=parent.parentElement)if(parent.tagName==='DETAILS')parent.open=true;
   target.scrollIntoView({block:'start'});target.setAttribute('tabindex','-1');target.focus({preventScroll:true});
 }
@@ -595,7 +744,7 @@ window.addEventListener('pywebviewready', async () => {
   $('bridgeHint').textContent = '本地工作台已连接。';
   try { await loadStores(await invoke('get_initial_store'));navigateToSection(await invoke('get_initial_section')); } catch (error) { feedback(error.message, true); }
   setInterval(async()=>{ if(!pending && document.visibilityState==='visible') {
-    try { if(currentStore)await refreshInfo(); } catch (_) { /* Explicit operations surface errors. */ }
+    try { await refreshInfo(); } catch (_) { /* Explicit operations surface errors. */ }
   } },10000);
 });
 setTimeout(() => {

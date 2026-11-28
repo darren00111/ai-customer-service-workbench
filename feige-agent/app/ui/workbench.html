@@ -3,47 +3,50 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>接入与试聊 · 抖店智能客服社区版</title>
+  <title>接入与试聊 · 多平台智能客服</title>
   <link rel="icon" href="../assets/app-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="workbench.css">
 </head>
 <body>
   <header>
-    <div><p class="eyebrow">抖店智能客服社区版</p><h1>试聊与改正</h1></div>
+    <div><p class="eyebrow">多平台智能客服</p><h1>试聊与改正</h1></div>
     <span class="badge" id="modelBadge">正在读取模型状态</span>
   </header>
   <main>
     <p class="notice">先试问一句。答错了，直接在右侧改正。这里的试聊不会发给顾客。</p>
     <p id="bridgeHint" role="status">正在连接桌面程序…</p>
-    <details class="card" id="modelSettings"><summary>千问模型设置</summary>
+    <details class="card" id="modelSettings"><summary>连接千问</summary>
+      <p>还没有密钥？<a href="https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key" target="_blank" rel="noopener noreferrer">去百炼北京区创建 API Key</a>。在百炼登录后，创建并复制通用 API Key，再回来粘贴。<a href="https://help.aliyun.com/zh/model-studio/new-free-quota" target="_blank" rel="noopener noreferrer">查看试用额度和收费规则</a>。</p>
       <form id="modelForm">
-        <label>模型名称<input id="modelName" value="qwen3.8-flash" maxlength="105" required></label>
-        <label>百炼接口地址<input id="modelEndpoint" type="url" required placeholder="https://业务空间ID.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"></label>
-        <label>API Key<input id="modelKey" type="password" autocomplete="off" maxlength="2000" placeholder="首次填写；已有密钥时留空保持原密钥"></label>
-        <label class="check"><input id="modelEnabled" type="checkbox" checked>启用千问语义理解（按百炼实际调用计费）</label>
-        <div class="button-row"><button type="submit">保存本机配置</button><button id="testModel" type="button" class="secondary">验证连接</button></div>
+        <label>粘贴 API Key<input id="modelKey" type="password" autocomplete="off" maxlength="2000" placeholder="已有密钥时留空，继续使用已保存的密钥"></label>
+        <div class="button-row"><button type="submit">连接并验证</button><button id="testModel" type="button" class="secondary">重试验证</button></div>
+        <details><summary>其它地域、模型和开关</summary>
+          <label>模型名称<input id="modelName" maxlength="105" placeholder="留空使用推荐模型"></label>
+          <label>百炼接口地址<input id="modelEndpoint" type="url" placeholder="留空使用北京区官方地址"></label>
+          <label class="check"><input id="modelEnabled" type="checkbox" checked>使用千问（按百炼实际调用计费）</label>
+        </details>
       </form>
-      <p>密钥由当前 Windows 账户加密保存，不显示明文，也不会随体验包分发。取消启用可使用有限的离线规则试聊；离线模式禁止新版引擎自动发送。</p>
+      <p>只在这个框里粘贴，不要发到 AI 对话里。密钥由当前 Windows 账户加密保存。</p>
       <p id="modelStatus" role="status">尚未读取配置。</p>
     </details>
     <section class="shop-controls" aria-label="选择或创建店铺">
       <label>当前店铺<select id="storeSelect" disabled></select></label>
-      <details id="storeOnboarding"><summary>接入抖店（社区版限 1 家）</summary>
+      <details><summary>接入新店铺</summary>
         <form id="createForm">
           <label>店铺标识<input id="newStoreId" pattern="[A-Za-z0-9_-]{1,64}" maxlength="64" required placeholder="例如 my_shop"></label>
           <label>店铺名称<input id="newStoreName" maxlength="100" required placeholder="例如 星光台球用品"></label>
-          <label>经营平台<select id="newPlatform"><option value="feige">抖店飞鸽</option></select></label>
+          <label>经营平台<select id="newPlatform"><option value="feige">抖店飞鸽</option><option value="taobao">淘宝／天猫（千牛待适配）</option><option value="pinduoduo">拼多多（网页连接待联调）</option><option value="xiaohongshu">小红书店铺（消息待接入）</option></select></label>
           <label>商家标识<input id="newMerchantId" value="local" pattern="[A-Za-z0-9_-]{1,64}" maxlength="64" required></label>
-          <p>社区版仅支持 1 家抖店，已有店铺后不能再次创建。</p>
+          <p>同一商家的多平台店铺填写相同商家标识，方便共用商品属性；每家店铺标识必须唯一。</p>
           <label>店铺品类<select id="newCategory"><option>通用零售</option><option>台球用品</option><option>服装</option><option>家居</option><option>数码用品</option></select></label>
           <button type="submit">创建店铺</button>
         </form>
-        <p>创建后先打开主窗口的飞鸽登录入口，配置本店资料和模型；可在主窗口“回复模式”中设置建议或自动回复。</p>
+        <p>创建后自动发送默认关闭。拼多多可进入网页连接联调；淘宝目前可检查千牛客户端结构，小红书消息待接入。</p>
       </details>
     </section>
     <section class="readiness" aria-label="接入检查" id="readiness"></section>
     <section class="card extra-panels" aria-labelledby="multiTitle">
-      <h2 id="multiTitle">店铺资料与会话准备</h2>
+      <h2 id="multiTitle">多平台资料与会话准备</h2>
       <p id="connectionStatus" role="status">选择店铺后显示平台连接能力。</p>
       <details id="pilotPanel" hidden><summary>淘宝／拼多多连接联调</summary>
         <p>先用测试会话核对登录身份、顾客、原文与收发回显。当前为开发验收流程，尚未开放正式自动接待。</p>
@@ -152,12 +155,27 @@
           <label>资料类型<select id="importKind">
             <option value="products">商品资料（JSON / CSV）</option><option value="business">店铺政策（JSON）</option>
             <option value="faq">常见问答（JSON）</option><option value="history">历史对话（JSON，仅生成候选）</option>
+            <option value="document">文档知识（Word / Excel / PDF / HTML / TXT）</option>
           </select></label>
           <label>资料来源<input id="source" required maxlength="200" placeholder="例如 商家商品中心导出 · 10月17日"></label>
-          <label>选择本地文件<input id="importFile" type="file" accept=".json,.csv"></label>
-          <label>或粘贴资料<textarea id="importContent" rows="5" maxlength="5000000" required spellcheck="false"></textarea></label>
-          <button type="submit">检查并生成版本</button>
+          <label id="importDrop">拖文件到这里，或点击选择<input id="importFile" type="file" accept=".json,.csv,.docx,.xlsx,.xls,.pdf,.html,.htm,.txt"></label>
+          <p class="muted">支持 Word .docx、Excel .xlsx/.xls、文字版 PDF、HTML、TXT，单文件限 5MB。文档先提取为可编辑条目，审核后保存为待启用版本。旧版 .doc 请另存为 .docx；扫描 PDF 需先文字识别。</p>
+          <label id="importTextLabel">或粘贴 JSON / CSV 资料<textarea id="importContent" rows="5" maxlength="5000000" required spellcheck="false"></textarea></label>
+          <button type="submit" id="importSubmit">检查并生成版本</button>
         </form>
+        <section id="documentReview" hidden aria-labelledby="documentReviewTitle">
+          <h3 id="documentReviewTitle">审核文档条目</h3>
+          <p id="documentSummary" role="status"></p>
+          <ul id="documentWarnings"></ul>
+          <label>查看提取结果<select id="documentKind" aria-label="查看提取的商品或问答"><option value="faq">常见问答</option><option value="products">商品资料</option></select></label>
+          <p>请勾选需要保留的条目，可直接修改问题和答案。商品参数、库存、优惠和售后承诺须按本店实际情况核实；售后处理仍由人工接手。</p>
+          <label>适用范围<select id="documentProduct"><option value="">全店通用（不含商品专属参数）</option></select></label>
+          <label>更新方式<select id="documentMerge"><option value="merge">增量合并，保留已有问答</option><option value="replace">完整替换常见问答</option></select></label>
+          <div class="button-row"><button type="button" id="documentSelectAll" class="secondary">全选</button><button type="button" id="documentSelectNone" class="secondary">全部取消</button></div>
+          <div id="documentEntries"></div>
+          <button type="button" id="documentStage">保存勾选条目为待启用版本</button>
+          <p>保存不会启用。还需在下方预览完整版本，再确认“我已核对”并点击“启用预览版本”。</p>
+        </section>
         <details><summary>查看导入格式示例</summary>
           <p>商品按完整列表更新，每件商品需有唯一标识和名称。价格、库存可附来源与有效期；CSV 的 aliases 使用 | 分隔。</p>
           <pre>[{"product_id":"A01","title":"台球杆","aliases":["黑杆"],"price":{"value":199,"source":"商品中心","expires_at":"2030-01-01"},"stock":8,"attributes":{"长度":"145cm"}}]</pre>
@@ -238,7 +256,7 @@
           <label>改什么<select id="quickKind"><option value="faq">答案说错了</option><option value="stock">库存不对</option><option value="price">价格不对</option></select></label>
           <label>适用商品<select id="quickProduct"><option value="">本店通用</option></select></label>
           <label><span id="quickValueLabel">应该怎么答</span><textarea id="quickValue" rows="3" maxlength="2000" required placeholder="直接写正确答案"></textarea></label>
-          <button id="quickSave" type="submit" disabled>保存并生效</button>
+          <button id="quickSave" type="submit" disabled>确认回复并沿用</button>
           <p id="quickResult" role="status"></p>
         </form>
         <section id="quickCards" hidden>

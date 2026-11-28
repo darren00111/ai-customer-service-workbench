@@ -13,9 +13,9 @@
  *   3) fill 之后校验 value 与「N/800」计数，React state 没跟上就拒绝发送
  */
 (function () {
-  if (window.__FGA && window.__FGA.__v === 8) return 'already';
+  if (window.__FGA && window.__FGA.__v === 9) return 'already';
 
-  var V = 8;
+  var V = 9;
   var activeConversationKey = '';
   /* 平台通知必须判在买家之前，否则「抖音电商智能客服已开启」这类文案
      会被当成买家消息送进判定，甚至被当成最后一条买家话来回复。 */
@@ -46,11 +46,15 @@
 
   function detectRole(bubble) {
     var t = txt(bubble);
+    var lines = t.split('\n').map(function (line) { return line.trim(); }).filter(Boolean);
+    var footer = lines.length > 1 ? lines[lines.length - 1] : '';
     if (SYSTEM_PAT.test(t)) return 'system';
-    if (/抖音电商智能客服发送|智能客服发送/.test(t)) return 'ai';
-    if (/商家配置发送/.test(t)) return 'merchant';
-    if (/(已读|未读)/.test(t)) return 'agent';
-    if (/[^\n]{0,12}发送\s*$/.test(t)) return 'agent';
+    if (/^(抖音电商)?智能客服发送$/.test(footer)) return 'ai';
+    if (footer === '商家配置发送') return 'merchant';
+    if (bubble.classList.contains('agent') || /^(已读|未读)$/.test(footer)) return 'agent';
+    if (/^[^\n]{1,12}发送$/.test(footer) && lines.slice(1,-1).some(function(line) {
+      return /^\d{1,2}:\d{2}(:\d{2})?$/.test(line);
+    })) return 'agent';
     return 'buyer';
   }
 
@@ -58,7 +62,7 @@
     var t = txt(bubble);
     var lines = t.split('\n').map(function (s) { return s.trim(); })
       .filter(function (s) { return s.length > 0; });
-    var drop = /^(\d{1,2}:\d{2}(:\d{2})?|已读|未读|系统消息|智能客服|商家配置发送|抖音电商智能客服发送|.*发送|0\/\d+)$/;
+    var drop = /^(\d{1,2}:\d{2}(:\d{2})?|已读|未读|系统消息|智能客服|商家配置发送|(抖音电商)?智能客服发送|0\/\d+)$/;
     return lines.filter(function (s) { return !drop.test(s); }).join(' / ').slice(0, 500);
   }
 
@@ -118,7 +122,17 @@
       for (var k = 0; k < attrs.length; k++) {
         if (b.getAttribute(attrs[k])) { messageKey = attrs[k] + ':' + b.getAttribute(attrs[k]); break; }
       }
-      return { role: detectRole(b), time: extractTime(b), content: extractContent(b),
+      var role = detectRole(b), content = extractContent(b);
+      if (role === 'buyer' && !content) {
+        var image = Array.from(b.querySelectorAll('img')).some(function(img) {
+          return !img.closest('[class*="avatar" i],[data-qa-id*="avatar" i]');
+        });
+        if (b.querySelector('video')) content = '【买家发来视频】';
+        else if (b.querySelector('audio')) content = '【买家发来语音】';
+        else if (image) content = '【买家发来图片】';
+        else if (messageKey) content = '【买家发来暂不能识别的内容】';
+      }
+      return { role: role, time: extractTime(b), content: content,
                key: messageKey, visibleIndex: i };
     });
 

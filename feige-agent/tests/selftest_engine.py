@@ -23,8 +23,8 @@ from app.engine import browser
 from app.engine import page as page_mod                  # noqa: E402
 from app.engine.page import PageAgent                    # noqa: E402
 
-CHROME = browser.find_chrome()
-PORT = 19423
+CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+PORT = 9333
 PROFILE = ROOT / "data" / "test-profile"
 MOCK = (ROOT / "tests" / "feige_mock.html").as_uri()
 
@@ -112,6 +112,14 @@ def main() -> int:
         check("角色识别 - 平台智能客服", "ai" in roles, str(roles))
         check("正文已剥离时间/已读噪声",
               all("已读" not in (m.get("content") or "") for m in snap.get("messages") or []))
+        cdp.evaluate("""(() => {const bubble=document.createElement('div');
+            bubble.setAttribute('data-qa-id','qa-message-warpper');
+            bubble.textContent='什么时候发送';
+            document.querySelector('#msgList').append(bubble); return true;})()""")
+        followup = page.read()
+        check("买家追问什么时候发送不被当成客服发言",
+              followup["lastRole"] == "buyer" and followup["latestBuyerMessage"] == "什么时候发送")
+        cdp.evaluate("document.querySelector('#msgList').lastElementChild.remove()")
 
         print("\n=== 3. 发送闸门 ===")
         st = page.status()

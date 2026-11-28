@@ -85,7 +85,8 @@ class MerchantEdits:
             value = redact(value.strip())
             if re.search(r'卖完|售罄|缺货|没货|库存|\d+(?:\.\d+)?\s*[元块]|优惠|赔[付偿]|退款|保证.{0,8}(?:到|送)|必[到达]',value):
                 raise ValueError('这段包含库存、价格或经营承诺。库存和价格请在上方切换修改；其他承诺请在店铺规则中确认。')
-            safe = set(result.get('intents',[])) <= {'unknown','faq','details'}
+            safe = (result.get('action') != 'handoff' and
+                    set(result.get('intents',[])) <= {'unknown','faq','details','greeting'})
             if not safe:
                 raise ValueError('这条涉及商品或经营资料，请切换“库存不对”“价格不对”，或在更多设置中修改对应资料。')
             if not product_id and re.search(r'这个|这根|这件|那个|前一个|上一款',original['question']):

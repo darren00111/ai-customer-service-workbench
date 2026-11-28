@@ -8,3 +8,4 @@
 .merchant-main #messages{min-height:110px;max-height:250px}.merchant-main #quickValue{min-height:44px}.merchant-main #quickValue[rows="3"]{min-height:88px}header{padding-block:18px}main{padding-block:18px}.edit-error{background:#fff0ed!important;color:#96342a}
 
 [hidden]{display:none!important}
+#documentReview{border-top:1px solid #d9dfd9;margin-top:20px;padding-top:8px}#documentEntries{display:grid;gap:14px;margin:16px 0;max-height:620px;overflow:auto;padding:3px}.document-entry{border:1px solid #d9dfd9;border-radius:9px;padding:14px;background:#f8faf7}.document-entry input:not([type=checkbox]){width:100%}#documentWarnings{padding-left:22px;color:#684c24}#documentSummary{font-weight:600;overflow-wrap:anywhere}

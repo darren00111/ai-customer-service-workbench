@@ -169,6 +169,19 @@ class FeigeAgent:
 
     # ---------- 控制 ----------
 
+    def enable_guided_reception(self) -> None:
+        if self.watcher.is_running():
+            return
+        previous = {key: self.cfg.get(key) for key in ("guided_reception", "auto_send")}
+        self.cfg.set("guided_reception", True)
+        self.cfg.set("auto_send", True)
+        try:
+            self.engine.reload_kb()
+        except Exception:
+            for key, value in previous.items():
+                self.cfg.set(key, value)
+            raise
+
     def start_watch(self) -> bool:
         started = self.watcher.start()
         self._note("开始监听" if started else "监听已在运行")
